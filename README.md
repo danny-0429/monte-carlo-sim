@@ -44,6 +44,7 @@
 | `baseline.py` | 逐路徑迴圈與 ThreadPool 的基準實作，供效能比較 |
 | `benchmark.py` | 三種實作的速度與結果一致性比較 |
 | `demo.py` | 用合成資料跑一次完整模擬並輸出路徑圖 |
+| `test_engine.py` | 重現性、手算對照、與基準實作一致性的單元測試 |
 
 ## 使用
 
@@ -51,11 +52,12 @@
 pip install -r requirements.txt
 python demo.py
 python benchmark.py 20000
+python -m unittest
 ```
 
 ```python
-from mc_engine import Params, simulate, FREE, BUST
+from mc_engine import BUST, TARGET, Params, simulate
 
 r = simulate(Params(win_rate=0.4, avg_win=30_000, avg_loss=15_000, n_sim=200_000, seed=1))
-print(r.rate(FREE), r.rate(BUST), r.elapsed)
+print(r.rate(TARGET), r.rate(BUST), r.elapsed)
 ```

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-向量化蒙地卡羅資金路徑模擬引擎
+向量化蒙地卡羅路徑模擬引擎
 
-模擬「每筆交易以固定單位進場、資金成長後加碼」的部位規則，
-一次平行推進數十萬條資金路徑，輸出破產率、最大回撤分佈、達標時間等統計。
+每一步依目前數值決定單位數，再加上隨機損益，直到達標、觸及下限或期滿。
+一次平行推進數十萬條路徑，輸出達標率、破產率、最大回撤分佈與達標時間。
 
 損益來源二選一：
   * 參數化     指定勝率與平均盈虧，幅度取自指數 / 固定 / 對數常態分佈，
@@ -25,7 +25,7 @@ from typing import Optional
 
 import numpy as np
 
-FREE, BUST, OPEN = 1, 2, 0          # outcome 代碼：達標 / 破產 / 期滿未結算
+OPEN, TARGET, BUST = 0, 1, 2        # outcome 代碼：期滿未結算 / 達標 / 破產
 
 
 # ======================================================================
@@ -47,9 +47,9 @@ class Params:
     empirical: Optional[np.ndarray] = None    # 重抽樣來源（單位損益）
     block_size: int = 1                # 1=IID，>1=區塊重抽樣
 
-    # --- 資金與部位 ---
+    # --- 規模與成本 ---
     initial_capital: float = 1_000_000
-    compound_interval: float = 250_000        # 每增加多少資金加一單位
+    compound_interval: float = 250_000        # 數值每增加多少加一單位
     margin_per_lot: float = 100_000           # 單位保證金，0=不限
     margin_usage: float = 1.0                 # 保證金使用率上限
     max_lots: int = 1000
@@ -57,21 +57,23 @@ class Params:
     slippage: float = 0.0                     # 單位滑價
 
     # --- 結算條件 ---
-    bk_limit: float = 100_000                 # 破產門檻
-    freedom_limit: float = 10_000_000         # 目標金額（今日購買力）
+    bust_limit: float = 100_000               # 破產門檻
+    target_limit: float = 10_000_000          # 達標門檻（隨 inflation 逐年上調）
     inflation: float = 0.02
     edge_half_life: float = 0.0               # 優勢半衰期(年)，0=不衰退
 
     # --- 模擬規模 ---
-    trades_per_year: float = 50.0
+    steps_per_year: float = 50.0
     n_steps: int = 2000
     n_sim: int = 200_000
     sample_paths: int = 300
     seed: Optional[int] = None
 
-    @property
-    def is_bootstrap(self) -> bool:
-        return self.dist == "bootstrap" and self.empirical is not None
+    def __post_init__(self):
+        if self.dist not in ("exp", "fixed", "lognorm", "bootstrap"):
+            raise ValueError(f"不支援的 dist：{self.dist!r}")
+        if self.dist == "bootstrap" and (self.empirical is None or len(self.empirical) == 0):
+            raise ValueError('dist="bootstrap" 需要非空的 empirical 樣本')
 
     @property
     def cost_per_lot(self) -> float:
@@ -80,11 +82,11 @@ class Params:
 
 @dataclass
 class Result:
-    capital: np.ndarray                # 最終資金（名目）
-    mdd: np.ndarray                    # 最大回撤 0~1
+    capital: np.ndarray                # 最終數值
+    mdd: np.ndarray                    # 最大回撤（占高點比例，數值跌破 0 時會大於 1）
     streak: np.ndarray                 # 最大連續虧損筆數
     settled: np.ndarray                # 結算時的步數
-    outcome: np.ndarray                # FREE / BUST / OPEN
+    outcome: np.ndarray                # TARGET / BUST / OPEN
     history: np.ndarray                # (n_steps+1, k) 抽樣路徑，結算後為 NaN
     threshold: np.ndarray              # 每步的目標門檻（含通膨）
     params: Params
@@ -95,7 +97,7 @@ class Result:
         return float(np.count_nonzero(self.outcome == kind)) / self.outcome.size
 
     def years_of(self, kind) -> np.ndarray:
-        return self.settled[self.outcome == kind] / max(self.params.trades_per_year, 1e-9)
+        return self.settled[self.outcome == kind] / max(self.params.steps_per_year, 1e-9)
 
 
 # ======================================================================
@@ -116,6 +118,7 @@ class Parametric(_Generator):
     def __init__(self, p: Params):
         self.p = p
         self.rho = float(np.clip(p.autocorr, -0.999, 0.999))
+        self.p_star = breakeven(p)
         self.prev = np.empty(0, dtype=bool)
 
     def reset(self, n, rng):
@@ -139,8 +142,7 @@ class Parametric(_Generator):
 
     def draw(self, rng, pnl, win, decay):
         p, m = self.p, pnl.size
-        p_star = breakeven(p)
-        wr = p_star + (p.win_rate - p_star) * decay
+        wr = self.p_star + (p.win_rate - self.p_star) * decay
 
         u = rng.random(m)
         if self.rho:
@@ -157,8 +159,8 @@ class Parametric(_Generator):
         if p.stop_loss > 0:
             np.maximum(pnl, -p.stop_loss, out=pnl, where=~win)
         if p.gap_prob > 0:
-            hit = (rng.random(m) < p.gap_prob) & ~win
-            pnl[hit] *= p.gap_mult
+            gap = (rng.random(m) < p.gap_prob) & ~win
+            pnl[gap] *= p.gap_mult
 
 
 class Bootstrap(_Generator):
@@ -197,35 +199,28 @@ class Bootstrap(_Generator):
 
 
 def make_generator(p: Params) -> _Generator:
-    return Bootstrap(p) if p.is_bootstrap else Parametric(p)
+    return Bootstrap(p) if p.dist == "bootstrap" else Parametric(p)
 
 
 def breakeven(p: Params) -> float:
     """損益兩平勝率：wr*W - (1-wr)*L - cost = 0。"""
-    if p.is_bootstrap:
-        pool = np.asarray(p.empirical)
-        w, l = pool[pool > 0], pool[pool <= 0]
-        aw = float(w.mean()) if w.size else 0.0
-        al = float(-l.mean()) if l.size else 0.0
-    else:
-        aw, al = p.avg_win, p.avg_loss
-    total = aw + al
-    return float(np.clip((al + p.cost_per_lot) / total, 0, 1)) if total > 0 else 1.0
+    total = p.avg_win + p.avg_loss
+    return float(np.clip((p.avg_loss + p.cost_per_lot) / total, 0, 1)) if total > 0 else 1.0
 
 
 # ======================================================================
 # 模擬
 # ======================================================================
 
-def simulate(p: Params, on_progress=None) -> Result:
+def simulate(p: Params) -> Result:
     t0 = time.perf_counter()
     rng = np.random.default_rng(p.seed)
-    n, tpy = p.n_sim, max(p.trades_per_year, 1e-9)
+    n, tpy = p.n_sim, max(p.steps_per_year, 1e-9)
     gen = make_generator(p)
 
     # 每步的目標門檻與優勢衰減係數（純量序列，先算好）
     yrs = np.arange(p.n_steps + 1) / tpy
-    threshold = p.freedom_limit * (1 + p.inflation) ** yrs
+    threshold = p.target_limit * (1 + p.inflation) ** yrs
     decay = (0.5 ** (yrs / p.edge_half_life)) if p.edge_half_life > 0 else np.ones_like(yrs)
 
     # 每條路徑的最終結果
@@ -259,12 +254,13 @@ def simulate(p: Params, on_progress=None) -> Result:
     usage = float(np.clip(p.margin_usage, 1e-6, 1.0))
     inv_mg = usage / p.margin_per_lot if p.margin_per_lot > 0 else 0.0
     cost, max_lots = p.cost_per_lot, float(p.max_lots)
-    step = 0
+    steps_done = 0
 
     for step in range(1, p.n_steps + 1):
         m = cap.size
         if m == 0:
             break
+        steps_done = step
         pnl, lots, tmp = buf["pnl"][:m], buf["lots"][:m], buf["tmp"][:m]
         win = buf["win"][:m]
 
@@ -295,17 +291,17 @@ def simulate(p: Params, on_progress=None) -> Result:
         if sel.any():
             history[step, slot[sel]] = cap[sel]
 
-        free = cap >= threshold[step]               # 結算
-        bust = cap < p.bk_limit
+        hit = cap >= threshold[step]                # 結算
+        bust = cap < p.bust_limit
         if inv_mg:
             bust |= cap < p.margin_per_lot          # 連一單位保證金都付不出
-        bust &= ~free
-        done = free | bust
+        bust &= ~hit
+        done = hit | bust
         if done.any():
             d = idx[done]
             capital[d], mdd_out[d], streak_out[d] = cap[done], mdd[done], streak[done]
             settled[d] = step
-            outcome[d] = np.where(free[done], FREE, BUST)
+            outcome[d] = np.where(hit[done], TARGET, BUST)
 
             keep = ~done
             idx, cap, peak = idx[keep], cap[keep], peak[keep]
@@ -313,12 +309,9 @@ def simulate(p: Params, on_progress=None) -> Result:
             slot = slot[keep]
             gen.compact(keep)
 
-        if on_progress and step % 10 == 0:
-            on_progress(step, p.n_steps, cap.size)
-
     if idx.size:                                    # 跑完仍存活 = 未達標
         capital[idx], mdd_out[idx], streak_out[idx] = cap, mdd, streak
         outcome[idx] = OPEN
 
     return Result(capital, mdd_out, streak_out, settled, outcome, history,
-                  threshold, p, step, time.perf_counter() - t0)
+                  threshold, p, steps_done, time.perf_counter() - t0)

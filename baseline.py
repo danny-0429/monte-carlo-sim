@@ -16,11 +16,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from mc_engine import BUST, FREE, OPEN, Params
+from mc_engine import BUST, OPEN, TARGET, Params
 
 
 def _one_path(p: Params, rng: random.Random):
-    tpy = max(p.trades_per_year, 1e-9)
+    tpy = max(p.steps_per_year, 1e-9)
     cap = peak = p.initial_capital
     mdd = 0.0
     run = streak = 0
@@ -41,10 +41,10 @@ def _one_path(p: Params, rng: random.Random):
         run = 0 if win else run + 1
         streak = max(streak, run)
 
-        target = p.freedom_limit * (1 + p.inflation) ** (step / tpy)
+        target = p.target_limit * (1 + p.inflation) ** (step / tpy)
         if cap >= target:
-            return cap, mdd, streak, step, FREE
-        if cap < p.bk_limit or (p.margin_per_lot > 0 and cap < p.margin_per_lot):
+            return cap, mdd, streak, step, TARGET
+        if cap < p.bust_limit or (p.margin_per_lot > 0 and cap < p.margin_per_lot):
             return cap, mdd, streak, step, BUST
     return cap, mdd, streak, p.n_steps, OPEN
 

@@ -16,14 +16,16 @@ from dataclasses import replace
 import numpy as np
 
 from baseline import simulate_loop, simulate_threadpool
-from mc_engine import BUST, FREE, Params, simulate
+from mc_engine import BUST, TARGET, Params, simulate
 
 
 def rates(outcome):
     n = outcome.size
-    f, b = np.count_nonzero(outcome == FREE) / n, np.count_nonzero(outcome == BUST) / n
+    f, b = np.count_nonzero(outcome == TARGET) / n, np.count_nonzero(outcome == BUST) / n
     # 二項分佈 95% 信賴區間半寬
-    ci = lambda x: 1.96 * np.sqrt(x * (1 - x) / n)
+    def ci(x):
+        return 1.96 * np.sqrt(x * (1 - x) / n)
+
     return f, ci(f), b, ci(b)
 
 
